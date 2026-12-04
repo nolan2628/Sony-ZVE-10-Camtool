@@ -96,7 +96,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from jiritsu_lib import connect  # noqa: E402
+from jiritsu_lib import connect, probe_writable  # noqa: E402
 from camdata import BACKUP_DIR, DATA_ROOT, EVIDENCE_DIR, PAYLOAD_DIR  # noqa: E402
 
 PAYLOAD = os.path.join(PAYLOAD_DIR, 'libJit_exec.so')
@@ -187,29 +187,8 @@ def _release():
         _conn = None
 
 
-_MOUNT_PROBE = f'{REMOTE_DIR}/.zvp_mnt'
+_MOUNT_PROBE = '.zvp_mnt'      # 探针文件名，路径由 jiritsu_lib 拼到暂存区
 _MOUNT_OK = None
-
-
-def _mount_ok(j):
-    """用 Jiritsu 文件动词做一次写-读-删往返，判断 /tmp/jiritsu 是否可写。
-
-    不再用 file_read(0xff01) 验活：2.03 起该通道被固件禁用，对任何文件都返回
-    128，会让每个命令都误报"未挂载"。而且它探的 tmmc.jit 只在装了 JIT 载荷的
-    机器上存在，preload 路线（本项目实际用法）根本没有这个文件。
-    """
-    tag = b'ZVPM'
-    try:
-        if j.write_file(_MOUNT_PROBE, tag)[0] != 0:
-            return False
-        st, d = j.read_file(_MOUNT_PROBE)
-        try:
-            j.delete_file(_MOUNT_PROBE)
-        except Exception:
-            pass
-        return isinstance(st, int) and st == 0 and d[:len(tag)] == tag
-    except Exception:
-        return False
 
 
 def ensure_mount():
@@ -218,6 +197,10 @@ def ensure_mount():
     删除 libJit.so 会触发 Jiritsu 的崩溃恢复，导致它把分区卸掉。
     此时路径读取返回 130，但分区数据完好 —— 发 JIRITSU_MOUNT(0x4002) 即可恢复。
 
+    验活用 Jiritsu 写-读-删往返，而不是 file_read(0xff01)：2.03 起该通道对
+    任何文件都返回 128，会让每个命令都误报"未挂载"；它探的 tmmc.jit 也只在装了
+    JIT 载荷的机器上存在，preload 路线（本项目实际用法）根本没有这个文件。
+
     结果按进程缓存：一次命令里多处调用只探测一次，也不重复刷警告。
     """
     global _MOUNT_OK
@@ -225,13 +208,13 @@ def ensure_mount():
         return _MOUNT_OK
 
     j = C()
-    if _mount_ok(j):
+    if probe_writable(j, _MOUNT_PROBE):
         _MOUNT_OK = True
         return True
 
     st, _ = j.jiritsu(0x4002)
     time.sleep(0.6)
-    if _mount_ok(j):
+    if probe_writable(j, _MOUNT_PROBE):
         print('（已重新挂载 /tmp/jiritsu）')
         _MOUNT_OK = True
         return True

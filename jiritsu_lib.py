@@ -220,17 +220,23 @@ def connect(timeout=90, verbose=True):
     return Jiritsu(auth, SonySenserDevice(auth.driver))
 
 
-def _health_via_jiritsu(j):
-    """2.03 起 FileControl(0xff01) 被固件禁用，改用 Jiritsu 通道做一次
-    真实读写往返来验活（比单次读取更严格：能写、能读、内容一致、能删）。"""
-    probe = '/tmp/jiritsu/.zvp_health'
-    tag = b'ZVPOK'
+REMOTE_DIR = '/tmp/jiritsu'
+
+
+def probe_writable(j, name='.zvp_probe', tag=b'ZVPOK'):
+    """用 Jiritsu 文件动词做一次写-读-删往返，确认暂存区可读写。
+
+    固件 2.03 起 FileControl(0xff01) 被禁用，验活只能走这条通道。
+    比单次读取更严格：能写、能读、内容一致、能删。
+    探针文件名可传，让不同调用方各自留痕、互不覆盖。
+    """
+    path = f'{REMOTE_DIR}/{name}'
     try:
-        j.select(probe)
-        j.write_file(probe, tag)
-        st, d = j.read_file(probe)
+        if j.write_file(path, tag)[0] != 0:
+            return False
+        st, d = j.read_file(path)
         try:
-            j.delete_file(probe)
+            j.delete_file(path)
         except Exception:
             pass
         return isinstance(st, int) and st == 0 and d[:len(tag)] == tag
@@ -247,7 +253,7 @@ def health(j):
             return True
     except Exception:
         pass
-    return _health_via_jiritsu(j)
+    return probe_writable(j, '.zvp_health')
 
 
 LAST_ERROR = ''
