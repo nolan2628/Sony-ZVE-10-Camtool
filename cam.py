@@ -187,23 +187,57 @@ def _release():
         _conn = None
 
 
+_MOUNT_PROBE = f'{REMOTE_DIR}/.zvp_mnt'
+_MOUNT_OK = None
+
+
+def _mount_ok(j):
+    """用 Jiritsu 文件动词做一次写-读-删往返，判断 /tmp/jiritsu 是否可写。
+
+    不再用 file_read(0xff01) 验活：2.03 起该通道被固件禁用，对任何文件都返回
+    128，会让每个命令都误报"未挂载"。而且它探的 tmmc.jit 只在装了 JIT 载荷的
+    机器上存在，preload 路线（本项目实际用法）根本没有这个文件。
+    """
+    tag = b'ZVPM'
+    try:
+        if j.write_file(_MOUNT_PROBE, tag)[0] != 0:
+            return False
+        st, d = j.read_file(_MOUNT_PROBE)
+        try:
+            j.delete_file(_MOUNT_PROBE)
+        except Exception:
+            pass
+        return isinstance(st, int) and st == 0 and d[:len(tag)] == tag
+    except Exception:
+        return False
+
+
 def ensure_mount():
-    """确保 /tmp/jiritsu 已挂载（nflasha6）。
+    """确保 /tmp/jiritsu 已挂载（nflasha6）且可写。
 
     删除 libJit.so 会触发 Jiritsu 的崩溃恢复，导致它把分区卸掉。
     此时路径读取返回 130，但分区数据完好 —— 发 JIRITSU_MOUNT(0x4002) 即可恢复。
+
+    结果按进程缓存：一次命令里多处调用只探测一次，也不重复刷警告。
     """
+    global _MOUNT_OK
+    if _MOUNT_OK is not None:
+        return _MOUNT_OK
+
     j = C()
-    resp, _ = j.file_read('/tmp/jiritsu/tmmc.jit')
-    if resp == 1:
+    if _mount_ok(j):
+        _MOUNT_OK = True
         return True
+
     st, _ = j.jiritsu(0x4002)
     time.sleep(0.6)
-    resp, _ = j.file_read('/tmp/jiritsu/tmmc.jit')
-    if resp == 1:
-        print('（已自动重新挂载 /tmp/jiritsu）')
+    if _mount_ok(j):
+        print('（已重新挂载 /tmp/jiritsu）')
+        _MOUNT_OK = True
         return True
-    print(f'警告: /tmp/jiritsu 未挂载，MOUNT 返回 '
+
+    _MOUNT_OK = False
+    print(f'警告: /tmp/jiritsu 不可写，MOUNT 返回 '
           f'{("0x%08x" % st) if isinstance(st, int) else st}')
     return False
 
