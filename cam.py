@@ -567,10 +567,11 @@ def cmd_doctor():
         ok = False
 
     print('\n== 3. Jiritsu 运行时 ==')
+    # tmmc.jit 是出厂 JIT 运行时，只有装过 JIT 载荷的机器才有；cleanup_jiritsu.py
+    # 也会主动删它。cam.py 的 sh 走的是 staged 载荷（下次执行时重新拷到 libJit.so），
+    # 没有它照样工作 —— 所以这里只报告，不作为失败条件。
     resp, d = read('/tmp/jiritsu/tmmc.jit')
-    print(f'  tmmc.jit  {"存在 " + str(len(d)) + "B" if resp == 1 else "不存在"}')
-    if resp != 1:
-        ok = False
+    print(f'  tmmc.jit  {"存在 " + str(len(d)) + "B" if resp == 1 else "不存在（未装 JIT 运行时，不影响 sh）"}')
     resp, d = read(R_LIB)
     print(f'  libJit.so {("存在 " + str(len(d)) + "B（载荷）") if resp == 1 else "不存在（干净状态）"}')
 
