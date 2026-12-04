@@ -220,13 +220,34 @@ def connect(timeout=90, verbose=True):
     return Jiritsu(auth, SonySenserDevice(auth.driver))
 
 
-def health(j):
-    """轻量健康检查：读一个必然存在的小文件。"""
+def _health_via_jiritsu(j):
+    """2.03 起 FileControl(0xff01) 被固件禁用，改用 Jiritsu 通道做一次
+    真实读写往返来验活（比单次读取更严格：能写、能读、内容一致、能删）。"""
+    probe = '/tmp/jiritsu/.zvp_health'
+    tag = b'ZVPOK'
     try:
-        resp, d = j.file_read('/version.txt')
-        return resp == 1 and len(d) > 0
+        j.select(probe)
+        j.write_file(probe, tag)
+        st, d = j.read_file(probe)
+        try:
+            j.delete_file(probe)
+        except Exception:
+            pass
+        return isinstance(st, int) and st == 0 and d[:len(tag)] == tag
     except Exception:
         return False
+
+
+def health(j):
+    """轻量健康检查：读一个必然存在的小文件。
+    固件 2.03 禁用了 0xff01，读取失败时回退到 Jiritsu 通道往返自检。"""
+    try:
+        resp, d = j.file_read('/version.txt')
+        if resp == 1 and len(d) > 0:
+            return True
+    except Exception:
+        pass
+    return _health_via_jiritsu(j)
 
 
 LAST_ERROR = ''
