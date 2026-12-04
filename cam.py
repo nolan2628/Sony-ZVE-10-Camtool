@@ -546,6 +546,7 @@ def cmd_shf(path):
 
 def cmd_doctor():
     ok = True
+    notes = 0
     print('== 1. 通道 ==')
     try:
         j = C()
@@ -576,19 +577,33 @@ def cmd_doctor():
     print(f'  libJit.so {("存在 " + str(len(d)) + "B（载荷）") if resp == 1 else "不存在（干净状态）"}')
 
     print('\n== 4. 备份完整性 ==')
-    if not os.path.isdir(BACKUP_DIR):
-        print('  X 备份目录不存在')
-        ok = False
+    key = ('nflasha7', 'nflasha15', 'nflasha6', 'nflasha4')
+    have = (sorted(f for f in os.listdir(BACKUP_DIR) if f.endswith('.bin'))
+            if os.path.isdir(BACKUP_DIR) else [])
+    if not have:
+        # 没备份过不是一个"故障"：doctor 用来判断工具链能不能干活，不该因为
+        # 用户还没跑过 backup 就判红。真正危险的是"备份看着有、其实不能用"。
+        print('  ! 尚未做本地备份 (7/15/6/4)，改工具或刷机前建议先跑 cam.py backup')
+        notes += 1
     else:
-        files = sorted(f for f in os.listdir(BACKUP_DIR) if f.endswith('.bin'))
-        print(f'  本地备份 {len(files)} 个文件')
-        missing = [d for d in ('nflasha7', 'nflasha15', 'nflasha6', 'nflasha4')
-                   if not os.path.exists(os.path.join(BACKUP_DIR, f'{d}.bin'))]
-        if missing:
-            print(f'  ! 缺少关键备份: {missing}')
+        print(f'  本地备份 {len(have)} 个文件')
+        bad, missing = [], []
+        for d in key:
+            p = os.path.join(BACKUP_DIR, f'{d}.bin')
+            if not os.path.exists(p):
+                missing.append(d)
+                continue
+            want, got = PARTS[d][0], os.path.getsize(p)
+            if got != want:
+                bad.append(f'{d}({got}B，应为 {want}B)')
+        if bad:
+            print(f'  X 备份损坏: {" ".join(bad)}')
             ok = False
-        else:
-            print('  关键分区齐备 (7/15/6/4)')
+        if missing:
+            print(f'  ! 缺少关键备份: {missing}（未完成，非损坏）')
+            notes += 1
+        if not bad and not missing:
+            print('  关键分区齐备 (7/15/6/4)，大小与分区表一致')
 
     print('\n== 5. 执行载荷 ==')
     if os.path.exists(PAYLOAD):
@@ -611,7 +626,10 @@ def cmd_doctor():
         print(f'  X {type(e).__name__}: {e}')
         ok = False
 
-    print('\n' + ('全部通过' if ok else '存在问题，见上'))
+    if ok:
+        print('\n' + ('全部通过' if not notes else f'通过（{notes} 条提示，见上）'))
+    else:
+        print('\n存在问题，见上')
     return 0 if ok else 1
 
 
