@@ -87,6 +87,8 @@ cam.py - ZV-E10 调试工具集
 """
 import hashlib
 import os
+import posixpath
+import shlex
 import struct
 import sys
 import time
@@ -94,7 +96,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from jiritsu_lib import connect  # noqa: E402
+from jiritsu_lib import connect, probe_writable  # noqa: E402
 from camdata import BACKUP_DIR, DATA_ROOT, EVIDENCE_DIR, PAYLOAD_DIR  # noqa: E402
 
 PAYLOAD = os.path.join(PAYLOAD_DIR, 'libJit_exec.so')
@@ -185,23 +187,40 @@ def _release():
         _conn = None
 
 
+_MOUNT_PROBE = '.zvp_mnt'      # 探针文件名，路径由 jiritsu_lib 拼到暂存区
+_MOUNT_OK = None
+
+
 def ensure_mount():
-    """确保 /tmp/jiritsu 已挂载（nflasha6）。
+    """确保 /tmp/jiritsu 已挂载（nflasha6）且可写。
 
     删除 libJit.so 会触发 Jiritsu 的崩溃恢复，导致它把分区卸掉。
     此时路径读取返回 130，但分区数据完好 —— 发 JIRITSU_MOUNT(0x4002) 即可恢复。
+
+    验活用 Jiritsu 写-读-删往返，而不是 file_read(0xff01)：2.03 起该通道对
+    任何文件都返回 128，会让每个命令都误报"未挂载"；它探的 tmmc.jit 也只在装了
+    JIT 载荷的机器上存在，preload 路线（本项目实际用法）根本没有这个文件。
+
+    结果按进程缓存：一次命令里多处调用只探测一次，也不重复刷警告。
     """
+    global _MOUNT_OK
+    if _MOUNT_OK is not None:
+        return _MOUNT_OK
+
     j = C()
-    resp, _ = j.file_read('/tmp/jiritsu/tmmc.jit')
-    if resp == 1:
+    if probe_writable(j, _MOUNT_PROBE):
+        _MOUNT_OK = True
         return True
+
     st, _ = j.jiritsu(0x4002)
     time.sleep(0.6)
-    resp, _ = j.file_read('/tmp/jiritsu/tmmc.jit')
-    if resp == 1:
-        print('（已自动重新挂载 /tmp/jiritsu）')
+    if probe_writable(j, _MOUNT_PROBE):
+        print('（已重新挂载 /tmp/jiritsu）')
+        _MOUNT_OK = True
         return True
-    print(f'警告: /tmp/jiritsu 未挂载，MOUNT 返回 '
+
+    _MOUNT_OK = False
+    print(f'警告: /tmp/jiritsu 不可写，MOUNT 返回 '
           f'{("0x%08x" % st) if isinstance(st, int) else st}')
     return False
 
@@ -246,13 +265,75 @@ def _save_state(st):
 
 # ---------------- 基础 IO ----------------
 
+def _jiritsu_read_raw(path):
+    """Jiritsu GET_FILE(17)：仅用于 /tmp/jiritsu 已挂载分区内的路径。"""
+    j = C()
+    j.select(path)
+    return j.read_file(path)
+
+
+def _jiritsu_write_raw(path, data):
+    """Jiritsu SET_FILE(16)：仅用于 /tmp/jiritsu 已挂载分区内的路径。"""
+    j = C()
+    j.select(path)
+    st, _ = j.jiritsu(16, b'\0\xff\0' + data)
+    return st
+
+
 def read(path):
-    resp, data = C().file_read(path)
-    return resp, data
+    """读远程文件。
+
+    2.03 固件彻底禁用了 FileControl(0xff01)（应答 0x80），因此按仓库声明的
+    "统一通过 Jiritsu 通道收发文件" 实现——任意路径都走 Jiritsu，不再分叉：
+
+    - `/tmp/jiritsu/` 下：直接 GET_FILE(17)
+    - 其他路径：先让机端 `cp` 到暂存区，再 Jiritsu 读回，读完清理暂存
+
+    返回码统一折算为 1=成功，保持与原 0xff01 调用方语义一致。
+    """
+    if path.startswith(REMOTE_DIR):
+        st, data = _jiritsu_read_raw(path)
+        return (1 if st == 0 else st), data
+
+    stage = f'{REMOTE_DIR}/_zvp_pull_{os.getpid()}_{posixpath.basename(path)}'
+    code, _ = sh(f'cp {shlex.quote(path)} {shlex.quote(stage)} && sync')
+    if code != 0:
+        return 128, b''
+    try:
+        st, data = _jiritsu_read_raw(stage)
+        return (1 if st == 0 else st), data
+    finally:
+        try:
+            C().delete_file(stage)
+        except Exception:
+            pass
 
 
 def write(path, data):
-    return C().file_write(path, data)
+    """写远程文件。同上：任意路径统一走 Jiritsu SET_FILE(16)。
+
+    `/tmp/jiritsu/` 下直接写；其他路径先写暂存区，再由机端 `mv` 原子覆盖，
+    既绕开 0xff01，也避免直接覆写正在被映射的文件。
+    """
+    if path.startswith(REMOTE_DIR):
+        st = _jiritsu_write_raw(path, data)
+        return (1 if st == 0 else st), b''
+
+    base = posixpath.basename(path)
+    parent = posixpath.dirname(path) or '/'
+    stage = f'{REMOTE_DIR}/_zvp_stage_{os.getpid()}_{base}'
+    st = _jiritsu_write_raw(stage, data)
+    if st != 0:
+        return st, b''
+    code, _ = sh(
+        f'mkdir -p {shlex.quote(parent)} && '
+        f'cp {shlex.quote(stage)} {shlex.quote(path)}.zvp_tmp && '
+        f'mv {shlex.quote(path)}.zvp_tmp {shlex.quote(path)} && '
+        f'rm -f {shlex.quote(stage)} && sync'
+    )
+    if code != 0:
+        return 128, b''
+    return 1, b''
 
 
 def read_or_die(path):
