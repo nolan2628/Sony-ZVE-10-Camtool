@@ -221,8 +221,14 @@ def connect(timeout=90, verbose=True):
 
 
 def health(j):
-    """轻量健康检查：读一个必然存在的小文件。"""
+    """轻量健康检查：优先验证 Jiritsu 通道，兼容 2.02 / 2.03。"""
     try:
+        st, _ = j.jiritsu(0x400d)
+        if isinstance(st, int) and st in (0, 0x10000006):
+            return True
+        st, _ = j.read_file('/tmp/jiritsu/tmmc.jit')
+        if isinstance(st, int) and st == 0:
+            return True
         resp, d = j.file_read('/version.txt')
         return resp == 1 and len(d) > 0
     except Exception:
@@ -295,6 +301,7 @@ def connect_hardened(attempts=4, timeout=60, verbose=True, verify=True):
     """
     global LAST_ERROR
     soft_done = False
+    svc_attempted = False
     for i in range(1, attempts + 1):
         pids = present()
         if verbose:
@@ -303,20 +310,30 @@ def connect_hardened(attempts=4, timeout=60, verbose=True, verify=True):
         if not pids:
             others = [p for p in scan_sony() if p not in (MSC_PID, SVC_PID)]
             if others:
-                LAST_ERROR = f'相机在，但 USB 模式不对：{mode_hint(others)}'
+                if svc_attempted and 0x0994 in others:
+                    LAST_ERROR = (
+                        '刚触发服务模式切换但未连接 0x0336，设备已回退 0x0994：'
+                        '请在 Zadig 中为 054C:0336 安装 libusbK 驱动（切勿只装 0D95），'
+                        '并拔插 USB 线后重试'
+                    )
+                else:
+                    LAST_ERROR = f'相机在，但 USB 模式不对：{mode_hint(others)}'
                 if verbose:
                     print('  ' + LAST_ERROR)
                 return None
             if wait_for(MSC_PID, 15) is None:
                 LAST_ERROR = '未检测到相机（0x0D95 / 0x0336 都不在）'
                 continue
+            pids = present()
 
-        st = probe_usb_state()
+        target_pid = SVC_PID if SVC_PID in pids else MSC_PID
+        st = probe_usb_state(target_pid)
         if verbose:
-            print(f'  USB 状态: {st}')
+            print(f'  USB 状态 (0x{target_pid:04x}): {st}')
         if st == 'no_driver':
-            LAST_ERROR = (f'设备被非 libusb 驱动占用 → 用 Zadig 给 '
-                          f'054C:{MSC_PID:04X} 装 WinUSB/libusbK')
+            role = '服务模式 Senser' if target_pid == SVC_PID else '大容量存储 MSC'
+            LAST_ERROR = (f'054C:{target_pid:04X}（{role}）被非 libusb 驱动占用 → '
+                          f'用 Zadig 给 054C:{target_pid:04X} 装 libusbK/WinUSB')
             if verbose:
                 print('  ' + LAST_ERROR)
             return None
@@ -333,10 +350,13 @@ def connect_hardened(attempts=4, timeout=60, verbose=True, verify=True):
                 print('  ' + LAST_ERROR)
             return None
 
+        if target_pid == MSC_PID:
+            svc_attempted = True
         try:
             j = connect(timeout=timeout, verbose=verbose)
             if j is None:
-                LAST_ERROR = '0x0336 未出现（认证后没切到服务模式）'
+                LAST_ERROR = ('0x0336 未出现或无法打开（请检查是否已在 Zadig 为 '
+                              '054C:0336 服务模式绑定 libusbK 驱动）')
             elif verify and not health(j):
                 LAST_ERROR = '通道无响应（health 失败）'
                 try:

@@ -185,24 +185,45 @@ def _release():
         _conn = None
 
 
+def _probe_jiritsu_rw(j):
+    """在缺少 tmmc.jit 的固件上用写读删探针验证 /tmp/jiritsu 已可读写。"""
+    probe_path = '/tmp/jiritsu/.mnt_probe'
+    try:
+        st_w, _ = j.write_file(probe_path, b'ok')
+        if st_w == 0:
+            try:
+                j.delete_file(probe_path)
+            except Exception:
+                pass
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def ensure_mount():
     """确保 /tmp/jiritsu 已挂载（nflasha6）。
 
     删除 libJit.so 会触发 Jiritsu 的崩溃恢复，导致它把分区卸掉。
-    此时路径读取返回 130，但分区数据完好 —— 发 JIRITSU_MOUNT(0x4002) 即可恢复。
+    此时路径读取返回非 0，但分区数据完好 —— 发 JIRITSU_MOUNT(0x4002) 即可恢复。
+    2.03 固件禁用了 0xff01，探测必须走 Jiritsu 0x40 read_file/write_file。
     """
     j = C()
-    resp, _ = j.file_read('/tmp/jiritsu/tmmc.jit')
-    if resp == 1:
+    st, _ = j.read_file('/tmp/jiritsu/tmmc.jit')
+    if st == 0:
         return True
-    st, _ = j.jiritsu(0x4002)
+    if st == 0x10000006 and _probe_jiritsu_rw(j):
+        return True
+    st_m, _ = j.jiritsu(0x4002)
     time.sleep(0.6)
-    resp, _ = j.file_read('/tmp/jiritsu/tmmc.jit')
-    if resp == 1:
+    st, _ = j.read_file('/tmp/jiritsu/tmmc.jit')
+    if st == 0:
         print('（已自动重新挂载 /tmp/jiritsu）')
         return True
+    if _probe_jiritsu_rw(j):
+        return True
     print(f'警告: /tmp/jiritsu 未挂载，MOUNT 返回 '
-          f'{("0x%08x" % st) if isinstance(st, int) else st}')
+          f'{("0x%08x" % st_m) if isinstance(st_m, int) else st_m}')
     return False
 
 
@@ -246,12 +267,22 @@ def _save_state(st):
 
 # ---------------- 基础 IO ----------------
 
+def _is_jiritsu_path(path):
+    return path == '/tmp/jiritsu' or path.startswith('/tmp/jiritsu/')
+
+
 def read(path):
+    if _is_jiritsu_path(path):
+        st, data = C().read_file(path)
+        return (1 if st == 0 else st), data
     resp, data = C().file_read(path)
     return resp, data
 
 
 def write(path, data):
+    if _is_jiritsu_path(path):
+        st, out = C().write_file(path, data)
+        return (1 if st == 0 else st), out
     return C().file_write(path, data)
 
 
@@ -268,6 +299,10 @@ def cmd_info():
     j = C()
     print('== 设备 ==')
     ver = read('/version.txt')
+    if ver[0] != 1:
+        code, out = sh('cat /version.txt 2>/dev/null', timeout=8.0)
+        if code == 0 and out.strip():
+            ver = (1, out.strip().encode('latin1'))
     if ver[0] == 1:
         print(f'  固件版本: {ver[1].decode("latin1").strip()}')
     else:
@@ -278,12 +313,38 @@ def cmd_info():
 
     print('\n== 关键文件 ==')
     ensure_mount()
+    sh_sizes = {}
     for p, note in [('/tmp/jiritsu/tmmc.jit', 'Jiritsu 运行时'),
                     ('/tmp/jiritsu/libJit.so', 'JIT 库（载荷落点）'),
                     ('/usr/bin/im.elf', '影像主进程'),
                     ('/usr/lib/libJiritsu.so', '工厂服务模块')]:
         resp, d = read(p)
-        state = f'{human(len(d))}' if resp == 1 else '不存在'
+        if resp == 1:
+            state = f'{human(len(d))}'
+        elif not _is_jiritsu_path(p) and resp == 128:
+            if not sh_sizes:
+                c_sz, out_sz = sh(
+                    'for f in /usr/bin/im.elf /usr/lib/libJiritsu.so; do '
+                    'if [ -e "$f" ]; then echo "$f=$(wc -c < "$f" 2>/dev/null || echo OK)"; '
+                    'else echo "$f=MISSING"; fi; done',
+                    timeout=8.0,
+                )
+                if c_sz == 0:
+                    for ln in out_sz.splitlines():
+                        if '=' in ln:
+                            k, v = ln.split('=', 1)
+                            sh_sizes[k.strip()] = v.strip()
+            sz_val = sh_sizes.get(p)
+            if sz_val and sz_val.isdigit():
+                state = f'{human(int(sz_val))}'
+            elif sz_val == 'OK':
+                state = '存在'
+            elif sz_val == 'MISSING':
+                state = '不存在'
+            else:
+                state = '0xff01禁用'
+        else:
+            state = '不存在'
         print(f'  {p:32s} {state:10s} {note}')
 
     print('\n== 分区 ==')
@@ -458,7 +519,10 @@ def sh(cmd, timeout=25.0):
     except Exception:
         pass
 
-    write(R_RUN, script.encode())
+    w_resp, _ = write(R_RUN, script.encode())
+    if w_resp != 1:
+        return -1, (f'命令脚本写入失败 ({R_RUN} resp='
+                    f'{("0x%08x" % w_resp) if isinstance(w_resp, int) else w_resp})')
 
     st, size = deploy_payload(0)
     if not (isinstance(st, int) and st == 0):
@@ -560,6 +624,10 @@ def cmd_doctor():
 
     print('\n== 2. 固件版本 ==')
     resp, d = read('/version.txt')
+    if resp != 1:
+        code, out = sh('cat /version.txt 2>/dev/null', timeout=8.0)
+        if code == 0 and out.strip():
+            resp, d = 1, out.strip().encode('latin1')
     if resp == 1:
         print(f'  {d.decode("latin1").strip()}')
     else:
@@ -568,9 +636,10 @@ def cmd_doctor():
 
     print('\n== 3. Jiritsu 运行时 ==')
     resp, d = read('/tmp/jiritsu/tmmc.jit')
-    print(f'  tmmc.jit  {"存在 " + str(len(d)) + "B" if resp == 1 else "不存在"}')
-    if resp != 1:
-        ok = False
+    if resp == 1:
+        print(f'  tmmc.jit  存在 {len(d)}B')
+    else:
+        print(f'  tmmc.jit  不存在（status={("0x%08x" % resp) if isinstance(resp, int) else resp}，干净机身属正常）')
     resp, d = read(R_LIB)
     print(f'  libJit.so {("存在 " + str(len(d)) + "B（载荷）") if resp == 1 else "不存在（干净状态）"}')
 
