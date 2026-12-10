@@ -87,6 +87,8 @@ cam.py - ZV-E10 调试工具集
 """
 import hashlib
 import os
+import posixpath
+import shlex
 import struct
 import sys
 import time
@@ -186,19 +188,26 @@ def _release():
 
 
 def _probe_jiritsu_rw(j):
-    """在缺少 tmmc.jit 的固件上用写读删探针验证 /tmp/jiritsu 已可读写。"""
+    """在缺少 tmmc.jit 的固件上用"写—读回—删"往返验证 /tmp/jiritsu 可读写。
+
+    只判写入成功不够：写入返回 0 但回读长度/内容不符时，后续 staging 仍会失败。
+    """
     probe_path = '/tmp/jiritsu/.mnt_probe'
+    tag = b'ZVPM'
     try:
-        st_w, _ = j.write_file(probe_path, b'ok')
-        if st_w == 0:
-            try:
-                j.delete_file(probe_path)
-            except Exception:
-                pass
-            return True
+        if j.write_file(probe_path, tag)[0] != 0:
+            return False
+        st, d = j.read_file(probe_path)
+        try:
+            j.delete_file(probe_path)
+        except Exception:
+            pass
+        return isinstance(st, int) and st == 0 and d[:len(tag)] == tag
     except Exception:
-        pass
-    return False
+        return False
+
+
+_MOUNT_OK = None
 
 
 def ensure_mount():
@@ -207,23 +216,34 @@ def ensure_mount():
     删除 libJit.so 会触发 Jiritsu 的崩溃恢复，导致它把分区卸掉。
     此时路径读取返回非 0，但分区数据完好 —— 发 JIRITSU_MOUNT(0x4002) 即可恢复。
     2.03 固件禁用了 0xff01，探测必须走 Jiritsu 0x40 read_file/write_file。
+
+    结果按进程缓存：一条命令里多个调用点只探测一次，失败也只警告一次。
     """
+    global _MOUNT_OK
+    if _MOUNT_OK is not None:
+        return _MOUNT_OK
+
     j = C()
     st, _ = j.read_file('/tmp/jiritsu/tmmc.jit')
     if st == 0:
+        _MOUNT_OK = True
         return True
     if st == 0x10000006 and _probe_jiritsu_rw(j):
+        _MOUNT_OK = True
         return True
     st_m, _ = j.jiritsu(0x4002)
     time.sleep(0.6)
     st, _ = j.read_file('/tmp/jiritsu/tmmc.jit')
     if st == 0:
         print('（已自动重新挂载 /tmp/jiritsu）')
+        _MOUNT_OK = True
         return True
     if _probe_jiritsu_rw(j):
+        _MOUNT_OK = True
         return True
     print(f'警告: /tmp/jiritsu 未挂载，MOUNT 返回 '
           f'{("0x%08x" % st_m) if isinstance(st_m, int) else st_m}')
+    _MOUNT_OK = False
     return False
 
 
@@ -271,19 +291,75 @@ def _is_jiritsu_path(path):
     return path == '/tmp/jiritsu' or path.startswith('/tmp/jiritsu/')
 
 
+def _jiritsu_read_raw(path):
+    """Jiritsu GET_FILE(17)：路径须在已挂载的暂存分区内。"""
+    j = C()
+    j.select(path)
+    return j.read_file(path)
+
+
+def _jiritsu_write_raw(path, data):
+    """Jiritsu SET_FILE(16)：路径须在已挂载的暂存分区内。"""
+    j = C()
+    j.select(path)
+    st, _ = j.jiritsu(16, b'\0\xff\0' + data)
+    return st
+
+
 def read(path):
+    """读远程文件。
+
+    2.03 固件对 FileControl(0xff01) 一律应答 128，凡走该通道的读取都会失败。
+    因此任意路径统一走 Jiritsu，不再分叉：
+
+    - 暂存分区内：直接 GET_FILE(17)
+    - 其他路径：机端 `cp` 到暂存区 → GET_FILE 读回 → 删除暂存
+
+    返回码折算为 1=成功，与原 0xff01 调用方语义一致。
+    """
     if _is_jiritsu_path(path):
-        st, data = C().read_file(path)
+        st, data = _jiritsu_read_raw(path)
         return (1 if st == 0 else st), data
-    resp, data = C().file_read(path)
-    return resp, data
+
+    stage = f'{REMOTE_DIR}/_zvp_pull_{os.getpid()}_{posixpath.basename(path)}'
+    code, _ = sh(f'cp {shlex.quote(path)} {shlex.quote(stage)} && sync')
+    if code != 0:
+        return 128, b''
+    try:
+        st, data = _jiritsu_read_raw(stage)
+        return (1 if st == 0 else st), data
+    finally:
+        try:
+            C().delete_file(stage)
+        except Exception:
+            pass
 
 
 def write(path, data):
+    """写远程文件。同上：任意路径统一走 Jiritsu SET_FILE(16)。
+
+    暂存分区内直接写；其他路径先写暂存区，再由机端 `cp` + `mv` 原子覆盖，
+    既绕开 0xff01，也避免直接覆写正在被映射的文件。
+    """
     if _is_jiritsu_path(path):
-        st, out = C().write_file(path, data)
-        return (1 if st == 0 else st), out
-    return C().file_write(path, data)
+        st = _jiritsu_write_raw(path, data)
+        return (1 if st == 0 else st), b''
+
+    base = posixpath.basename(path)
+    parent = posixpath.dirname(path) or '/'
+    stage = f'{REMOTE_DIR}/_zvp_stage_{os.getpid()}_{base}'
+    st = _jiritsu_write_raw(stage, data)
+    if st != 0:
+        return st, b''
+    code, _ = sh(
+        f'mkdir -p {shlex.quote(parent)} && '
+        f'cp {shlex.quote(stage)} {shlex.quote(path)}.zvp_tmp && '
+        f'mv {shlex.quote(path)}.zvp_tmp {shlex.quote(path)} && '
+        f'rm -f {shlex.quote(stage)} && sync'
+    )
+    if code != 0:
+        return 128, b''
+    return 1, b''
 
 
 def read_or_die(path):
