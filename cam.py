@@ -174,15 +174,21 @@ def _reconnect(attempts=3, timeout=45):
     return _conn is not None
 
 
-def _release():
+def _release(wait_msc=True):
     """进程退出时释放 USB，否则下次连接会握手失败"""
     global _conn
     if _conn is not None:
+        conn = _conn
+        _conn = None
         try:
-            _conn.stop()
+            conn.stop(wait_msc=wait_msc)
+        except TypeError:
+            try:
+                conn.stop()
+            except Exception:
+                pass
         except Exception:
             pass
-        _conn = None
 
 
 def _probe_jiritsu_rw(j):
@@ -474,6 +480,8 @@ def cmd_get(remote, local=None):
 def cmd_put(local, remote):
     if not os.path.exists(local):
         die(f'本地文件不存在: {local}')
+    if _is_jiritsu_path(remote):
+        ensure_mount()
     blob = open(local, 'rb').read()
     t0 = time.time()
     resp, _ = write(remote, blob)
@@ -1315,6 +1323,7 @@ def cmd_kill(target, confirm=False, sig=9):
 
 def cmd_reboot(action='reboot', confirm=False):
     """重启/关机：cam.py reboot [reboot|poweroff] --confirm"""
+    global _conn
     if not confirm:
         print(f'预览: sync; {action}（加 --confirm 执行）')
         return
@@ -1323,6 +1332,8 @@ def cmd_reboot(action='reboot', confirm=False):
         sh(f'sync; {action}', timeout=10)
     except Exception:
         pass
+    # 相机正在重启并断开 USB，丢弃当前连接引用避免退出时阻塞等待 0x0D95
+    _conn = None
 
 
 # ---------------- 远端分析 ----------------
@@ -1519,17 +1530,7 @@ def cmd_snapdiff(a=None, b=None):
 USAGE = __doc__
 
 
-def main():
-    if len(sys.argv) < 2:
-        print(USAGE)
-        return 0
-    cmd = sys.argv[1]
-    args = sys.argv[2:]
-
-    if cmd in ('-h', '--help', 'help'):
-        print(USAGE)
-        return 0
-
+def _dispatch(cmd, args):
     # --- 设备与备份 ---
     if cmd == 'info':
         cmd_info()
@@ -1724,6 +1725,96 @@ def main():
     else:
         die(f'未知命令: {cmd}\n\n{USAGE}')
     return 0
+
+
+def cmd_rpc():
+    """单会话 JSON-RPC 工作模式：复用同一条 USB 服务模式连接执行多条子命令。"""
+    import contextlib
+    import io
+    import json
+
+    real_out = sys.stdout
+    real_out.write(json.dumps({'ready': True, 'version': 1}) + '\n')
+    real_out.flush()
+    try:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except Exception as e:
+                real_out.write(json.dumps({
+                    'returncode': 2, 'stdout': '', 'stderr': f'invalid rpc json: {e}',
+                }, ensure_ascii=False) + '\n')
+                real_out.flush()
+                continue
+
+            if req.get('op') == 'close':
+                _release(wait_msc=bool(req.get('wait_msc', True)))
+                real_out.write(json.dumps({'returncode': 0, 'stdout': '', 'stderr': ''}) + '\n')
+                real_out.flush()
+                break
+
+            req_args = list(req.get('args') or [])
+            if not req_args:
+                real_out.write(json.dumps({
+                    'returncode': 2, 'stdout': '', 'stderr': 'empty rpc args',
+                }, ensure_ascii=False) + '\n')
+                real_out.flush()
+                continue
+
+            subcmd = req_args[0]
+            subargs = req_args[1:]
+            if subcmd == 'sh' and req.get('sh_timeout') and '-t' not in subargs and '--timeout' not in subargs:
+                subargs = ['-t', str(req['sh_timeout'])] + subargs
+            if subcmd == 'wait' and _conn is not None:
+                _release(wait_msc=False)
+
+            buf_out = io.StringIO()
+            buf_err = io.StringIO()
+            rc = 0
+            try:
+                with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                    ret = _dispatch(subcmd, subargs)
+                    if isinstance(ret, int):
+                        rc = ret
+            except SystemExit as exc:
+                if exc.code is None:
+                    rc = 0
+                elif isinstance(exc.code, int):
+                    rc = exc.code
+                else:
+                    buf_err.write(str(exc.code) + '\n')
+                    rc = 1
+            except Exception as exc:
+                buf_err.write(f'{type(exc).__name__}: {exc}\n')
+                rc = 1
+
+            real_out.write(json.dumps({
+                'returncode': rc,
+                'stdout': buf_out.getvalue(),
+                'stderr': buf_err.getvalue(),
+            }, ensure_ascii=False) + '\n')
+            real_out.flush()
+    finally:
+        _release(wait_msc=True)
+    return 0
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(USAGE)
+        return 0
+    cmd = sys.argv[1]
+    args = sys.argv[2:]
+
+    if cmd in ('-h', '--help', 'help'):
+        print(USAGE)
+        return 0
+    if cmd == 'rpc':
+        return cmd_rpc()
+    return _dispatch(cmd, args)
 
 
 if __name__ == '__main__':

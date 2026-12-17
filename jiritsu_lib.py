@@ -5,7 +5,9 @@ jiritsu_lib.py - 共用连接层（MSC auth -> 0x0336 -> 服务 auth -> 通道�
 被 probe/dump 脚本复用，避免每个脚本重复写认证流程。
 """
 import os
+import re
 import struct
+import subprocess
 import sys
 import time
 
@@ -41,12 +43,129 @@ import usb.util
 import usb.backend.libusb1
 import libusb_package
 
-from pmca.usb.driver.generic import GenericUsbDriver
+from pmca.usb import MscDevice
+from pmca.usb.driver.generic import GenericUsbDriver, MscBbbDriver, MscCbiDriver
 from pmca.usb.driver.generic.libusb import UsbBackend
 from pmca.usb.sony import SonySenserAuthDevice, SonySenserDevice
 
 MSC_PID = 0x0D95
 SVC_PID = 0x0336
+
+
+def _is_darwin():
+    return sys.platform == 'darwin'
+
+
+class _DarwinUsbBackend(UsbBackend):
+    """macOS 专用 libusb 后端：禁止重复 detach_kernel_driver，保留超时，显式管理生命周期。"""
+
+    def __init__(self, device, timeout_ms=15000):
+        super().__init__(device)
+        self.dev.default_timeout = timeout_ms
+
+    def __del__(self):
+        # 避免临时对象 GC 提前 dispose_resources 释放已 claim 的接口；由连接层显式释放
+        pass
+
+    def reset(self):
+        # macOS 上仅允许在 MSC 准备阶段 detach 一次，禁止 MscDevice/Auth/Senser 再次 detach
+        pass
+
+
+def _mac_find_sony_msc_disks():
+    """通过 IORegistry 查找 054C:0D95 下挂载的 IOMedia/IOCDMedia 整盘 BSD 名（如 disk4）。"""
+    out = ''
+    for cls in ('IOUSBHostDevice', 'IOUSBDevice'):
+        try:
+            proc = subprocess.run(
+                ['ioreg', '-r', '-c', cls, '-l', '-w', '0'],
+                capture_output=True, text=True, timeout=10,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                out = proc.stdout
+                break
+        except Exception:
+            continue
+    if not out:
+        return []
+
+    disks = set()
+    blocks = re.split(r'(?=^\+-o )', out, flags=re.MULTILINE)
+    for blk in blocks:
+        if '"idVendor" = 1356' in blk and '"idProduct" = 3477' in blk:
+            for m in re.finditer(r'"BSD Name"\s*=\s*"(disk\d+)(?:s\d+)?"', blk):
+                disks.add(m.group(1))
+    return sorted(disks)
+
+
+def _mac_wait_and_unmount_msc_disks(settle_timeout=6.0, verbose=True):
+    """等待 macOS 挂载完 SD 卡与 PMHOME 后仅执行 unmountDisk（严禁 eject，否则相机退回回放）。"""
+    t0 = time.time()
+    prev = []
+    stable = 0
+    disks = []
+    while time.time() - t0 < settle_timeout:
+        cur = _mac_find_sony_msc_disks()
+        if cur:
+            disks = cur
+            if cur == prev:
+                stable += 1
+                if stable >= 2:
+                    break
+            else:
+                stable = 0
+                prev = cur
+        time.sleep(0.5)
+
+    for disk in disks:
+        dev_node = f'/dev/{disk}'
+        if verbose:
+            print(f'  macOS: diskutil unmountDisk {dev_node}')
+        try:
+            subprocess.run(
+                ['diskutil', 'unmountDisk', dev_node],
+                capture_output=True, text=True, timeout=15,
+            )
+        except Exception as e:
+            if verbose:
+                print(f'  unmountDisk {dev_node} 异常（继续）: {e}')
+    return disks
+
+
+def _mac_send_scsi_inquiry(msc, backend, verbose=True):
+    """detach 并 claim 接口 0 后立即发标准 SCSI INQUIRY，避免相机误判为充电器。"""
+    iface = None
+    try:
+        for cfg in msc:
+            for intf in cfg:
+                iface = intf
+                break
+            if iface is not None:
+                break
+    except Exception:
+        iface = None
+    proto = getattr(iface, 'bInterfaceProtocol', 0x50) if iface is not None else 0x50
+    drv = MscCbiDriver(backend) if proto in (0, 1) else MscBbbDriver(backend)
+    info = MscDevice(drv).getDeviceInfo()
+    if verbose:
+        print(f'  macOS SCSI INQUIRY: {info.manufacturer} {info.model}')
+    return info
+
+
+def _mac_wait_for_svc(timeout, bus=None, port_numbers=None):
+    """等待 054C:0336 出现，优先匹配同一 USB 端口。"""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        devs = list(usb.core.find(find_all=True, idVendor=0x054c, idProduct=SVC_PID,
+                                  backend=libusb_backend()))
+        if devs:
+            if bus is not None and port_numbers is not None:
+                for d in devs:
+                    if getattr(d, 'bus', None) == bus and getattr(d, 'port_numbers', None) == port_numbers:
+                        return d
+            return devs[0]
+        time.sleep(0.5)
+    return None
 
 
 def libusb_backend():
@@ -80,6 +199,7 @@ def reset_devices(settle=2.5, verbose=False):
     对 0x0336 / 0x0D95 依次 reset 并释放句柄。握手错位
     （'NoneType' object has no attribute 'cmd'）、claim 被拒、管道 stall
     这三类僵死都靠它恢复。
+    macOS 下禁止调用 d.reset()（libusb_reset_device 会让相机误判为充电器并拒绝切入 0x0336）。
     """
     hit = []
     for pid in (SVC_PID, MSC_PID):
@@ -87,11 +207,15 @@ def reset_devices(settle=2.5, verbose=False):
         if d is None:
             continue
         hit.append(pid)
-        try:
-            d.reset()
-        except Exception as e:
+        if _is_darwin():
             if verbose:
-                print(f'  reset 0x{pid:04x} 失败: {type(e).__name__}: {e}')
+                print(f'  macOS: 跳过 libusb_reset_device(0x{pid:04x})，仅释放句柄')
+        else:
+            try:
+                d.reset()
+            except Exception as e:
+                if verbose:
+                    print(f'  reset 0x{pid:04x} 失败: {type(e).__name__}: {e}')
         try:
             usb.util.dispose_resources(d)
         except Exception:
@@ -172,15 +296,31 @@ class Jiritsu:
     def mem_dump(self, base, size):
         return self.pkt(0xff03, struct.pack('<II', base, size))
 
-    def stop(self):
+    def stop(self, wait_msc=False):
         try:
             self.auth.stop()
         except Exception:
             pass
+        if _is_darwin():
+            dev = getattr(getattr(getattr(self.auth, 'driver', None), 'backend', None), 'dev', None)
+            if dev is not None:
+                try:
+                    usb.util.release_interface(dev, 0)
+                except Exception:
+                    pass
+                try:
+                    usb.util.dispose_resources(dev)
+                except Exception:
+                    pass
+            if wait_msc:
+                wait_for(MSC_PID, 10.0)
 
 
-def connect(timeout=90, verbose=True):
-    """返回 Jiritsu 实例；失败返回 None"""
+def _connect_darwin(timeout=90, verbose=True):
+    """macOS 专用握手流程（Issue #61）：
+    unmountDisk (非 eject) -> detach 一次 -> claim -> SCSI INQUIRY -> MSC auth
+    -> 等待同端口 0x0336 -> sleep 2s -> claim (不 detach) -> service auth。
+    """
     usb_to = int(os.environ.get('CAM_USB_TIMEOUT', '15000'))
     dev = find(SVC_PID)
     if dev is None:
@@ -189,10 +329,76 @@ def connect(timeout=90, verbose=True):
             if verbose:
                 print('X 无 0x0D95 / 0x0336')
             return None
+        _mac_wait_and_unmount_msc_disks(verbose=verbose)
+        msc = find(MSC_PID) or msc
+        bus = getattr(msc, 'bus', None)
+        port_numbers = getattr(msc, 'port_numbers', None)
+        msc.default_timeout = usb_to
+        try:
+            if msc.is_kernel_driver_active(0):
+                msc.detach_kernel_driver(0)
+        except NotImplementedError:
+            pass
+        usb.util.claim_interface(msc, 0)
+        backend = _DarwinUsbBackend(msc, timeout_ms=usb_to)
+        try:
+            _mac_send_scsi_inquiry(msc, backend, verbose=verbose)
+            if verbose:
+                print('MSC auth (macOS)...')
+            auth = SonySenserAuthDevice(GenericUsbDriver(backend))
+            auth.start()
+            auth.authenticate()
+        finally:
+            try:
+                usb.util.release_interface(msc, 0)
+            except Exception:
+                pass
+            try:
+                usb.util.dispose_resources(msc)
+            except Exception:
+                pass
+        if verbose:
+            print(f'  等待 0x0336（最多 {timeout}s）...')
+        dev = _mac_wait_for_svc(timeout, bus=bus, port_numbers=port_numbers)
+        if dev is None:
+            if verbose:
+                print('X 0x0336 未出现')
+            return None
+        if verbose:
+            print('  0x0336 已出现，等待 2s 稳定...')
+        time.sleep(2.0)
+
+    dev.default_timeout = usb_to
+    usb.util.claim_interface(dev, 0)
+    svc_backend = _DarwinUsbBackend(dev, timeout_ms=usb_to)
+    if verbose:
+        print('service auth (macOS)...')
+    auth = SonySenserAuthDevice(GenericUsbDriver(svc_backend))
+    auth.start()
+    auth.authenticate()
+    if verbose:
+        print('  OK')
+    return Jiritsu(auth, SonySenserDevice(auth.driver))
+
+
+def connect(timeout=90, verbose=True):
+    """返回 Jiritsu 实例；失败返回 None"""
+    if _is_darwin():
+        return _connect_darwin(timeout=timeout, verbose=verbose)
+
+    usb_to = int(os.environ.get('CAM_USB_TIMEOUT', '15000'))
+    dev = find(SVC_PID)
+    if dev is None:
+        msc = find(MSC_PID)
+        if msc is None:
+            if verbose:
+                print('X 无 0x0D95 / 0x0336')
+            return None
+        msc_backend = UsbBackend(msc)
         msc.default_timeout = usb_to
         if verbose:
             print('MSC auth...')
-        auth = SonySenserAuthDevice(GenericUsbDriver(UsbBackend(msc)))
+        auth = SonySenserAuthDevice(GenericUsbDriver(msc_backend))
         auth.start()
         auth.authenticate()
         try:
@@ -209,10 +415,11 @@ def connect(timeout=90, verbose=True):
         if verbose:
             print('  0x0336 已出现')
 
+    svc_backend = UsbBackend(dev)
     dev.default_timeout = usb_to
     if verbose:
         print('service auth...')
-    auth = SonySenserAuthDevice(GenericUsbDriver(UsbBackend(dev)))
+    auth = SonySenserAuthDevice(GenericUsbDriver(svc_backend))
     auth.start()
     auth.authenticate()
     if verbose:
@@ -285,8 +492,17 @@ def probe_usb_state(pid=None):
         # Windows 上通常是 USBSTOR 把它抢回去了。
         return 'no_driver'
     except usb.core.USBError as e:
+        err = getattr(e, 'errno', None)
+        bec = getattr(e, 'backend_error_code', None)
+        if _is_darwin():
+            if (err == 13 or bec == -3) and hasattr(os, 'geteuid') and os.geteuid() != 0:
+                return 'need_sudo'
+            if pid == MSC_PID and (err in (13, 16) or bec in (-3, -6)):
+                # macOS 上 054C:0D95 在 unmountDisk + detach 前由 IOUSBMassStorageDriver 占用，属正常状态
+                return 'ok'
+            return 'hung'
         # Windows: 13=EACCES(被占用)，-12=NOT_SUPPORTED
-        if getattr(e, 'errno', None) in (13, -12):
+        if err in (13, -12) or bec in (-3, -12):
             return 'no_driver'
         return 'hung'
     except Exception:
@@ -330,10 +546,24 @@ def connect_hardened(attempts=4, timeout=60, verbose=True, verify=True):
         st = probe_usb_state(target_pid)
         if verbose:
             print(f'  USB 状态 (0x{target_pid:04x}): {st}')
+        if st == 'need_sudo':
+            LAST_ERROR = (
+                'macOS 访问相机 USB 接口需要 root 权限 → '
+                '请使用 sudo -H uv run ... 重新运行'
+            )
+            if verbose:
+                print('  ' + LAST_ERROR)
+            return None
         if st == 'no_driver':
             role = '服务模式 Senser' if target_pid == SVC_PID else '大容量存储 MSC'
-            LAST_ERROR = (f'054C:{target_pid:04X}（{role}）被非 libusb 驱动占用 → '
-                          f'用 Zadig 给 054C:{target_pid:04X} 装 libusbK/WinUSB')
+            if _is_darwin():
+                LAST_ERROR = (
+                    f'macOS 无法独占 054C:{target_pid:04X}（{role}）→ '
+                    '请确认使用 sudo -H 运行，且未在访达中弹出(eject)磁盘'
+                )
+            else:
+                LAST_ERROR = (f'054C:{target_pid:04X}（{role}）被非 libusb 驱动占用 → '
+                              f'用 Zadig 给 054C:{target_pid:04X} 装 libusbK/WinUSB')
             if verbose:
                 print('  ' + LAST_ERROR)
             return None
